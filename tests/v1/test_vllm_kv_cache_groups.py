@@ -9,12 +9,16 @@ import torch
 
 # First Party
 from lmcache.integration.vllm.kv_cache_groups import (
+    VLLM_NULL_BLOCK_ID,
     create_engine_group_infos_from_vllm,
+    expand_block_ids_to_kernel_pages,
     get_tokens_per_block,
     is_scratch_spec,
+    is_windowed_group,
+    vllm_mamba_cache_mode,
 )
-from lmcache.v1.kv_layer_groups import EXCLUDED_ENGINE_GROUP
-from lmcache.v1.multiprocess.group_view import (
+from lmcache.v1.common.group_view import (
+    EXCLUDED_ENGINE_GROUP,
     expand_engine_block_ids,
     get_engine_group_indices,
     num_engine_groups,
@@ -47,6 +51,11 @@ class SlidingWindowSpec(AttentionSpec):
 @dataclass
 class SlidingWindowMLASpec(SlidingWindowSpec):
     pass
+
+
+@dataclass
+class ChunkedLocalAttentionSpec(AttentionSpec):
+    attention_chunk_size: int
 
 
 @dataclass
@@ -86,10 +95,21 @@ class MockKVCacheGroup:
 @dataclass
 class MockKVCacheConfig:
     kv_cache_groups: list[MockKVCacheGroup]
+    # Block IDs vLLM allocated; matches the page count of _same_shape_caches.
+    num_blocks: int = 32
 
 
 def _same_shape_caches(names: list[str]) -> dict[str, torch.Tensor]:
     return {n: torch.randn(2, 32, 16, 8, 64, dtype=torch.float16) for n in names}
+
+
+def _paged_cache(num_pages: int, page_tokens: int) -> torch.Tensor:
+    """A K/V-first cache of ``num_pages`` pages, ``page_tokens`` slots each.
+
+    The head count equals the page size so the block axis reads the same
+    whichever of NHD / HND the detector resolves.
+    """
+    return torch.randn(2, num_pages, page_tokens, page_tokens, 64, dtype=torch.float16)
 
 
 def _mla_caches(names: list[str]) -> dict[str, torch.Tensor]:
@@ -99,7 +119,7 @@ def _mla_caches(names: list[str]) -> dict[str, torch.Tensor]:
 
 def test_conversion_defaults_to_single_group_without_config():
     """No vLLM KV cache groups -> all layers fall into a single engine group."""
-    spec = create_engine_group_infos_from_vllm(
+    spec, _ = create_engine_group_infos_from_vllm(
         None, _same_shape_caches(["layer.0", "layer.1"])
     )
 
@@ -110,9 +130,9 @@ def test_conversion_defaults_to_single_group_without_config():
 
 def test_connector_and_server_agree_on_mixed_stride_groups() -> None:
     # First Party
-    from lmcache.utils import EngineType
-    from lmcache.v1.gpu_connector.utils import normalize_and_discover_per_layer_formats
-    from lmcache.v1.kv_layer_groups import KVLayerGroupsManager
+    from lmcache.v1.common.custom_types import EngineType
+    from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
+    from lmcache.v1.common.utils import normalize_and_discover_per_layer_formats
 
     caches = {
         f"layer.{idx}": torch.empty_strided(
@@ -120,7 +140,7 @@ def test_connector_and_server_agree_on_mixed_stride_groups() -> None:
         )
         for idx, stride in enumerate((65536, 65536, 65536, 73856))
     }
-    infos = create_engine_group_infos_from_vllm(None, caches)
+    infos, _ = create_engine_group_infos_from_vllm(None, caches)
     assert [info.layer_indices for info in infos] == [(0, 1, 2), (3,)]
     normalized, formats = normalize_and_discover_per_layer_formats(
         list(caches.values()), [], EngineType.VLLM
@@ -135,7 +155,7 @@ def test_connector_and_server_agree_on_mixed_stride_groups() -> None:
 
 def test_conversion_preserves_engine_group_layers():
     """Two engine groups with identical tensor shape stay separate by group."""
-    spec = create_engine_group_infos_from_vllm(
+    spec, _ = create_engine_group_infos_from_vllm(
         MockKVCacheConfig(
             kv_cache_groups=[
                 MockKVCacheGroup(
@@ -159,7 +179,7 @@ def test_conversion_splits_by_lmcache_layer_identity():
     caches = _same_shape_caches(["layer.0", "layer.1", "layer.2", "layer.3"])
     # layer.4 has a different head count -> distinct transfer identity.
     caches["layer.4"] = torch.randn(2, 32, 16, 16, 64, dtype=torch.float16)
-    spec = create_engine_group_infos_from_vllm(
+    spec, _ = create_engine_group_infos_from_vllm(
         MockKVCacheConfig(
             kv_cache_groups=[
                 MockKVCacheGroup(
@@ -185,7 +205,7 @@ def test_conversion_splits_by_lmcache_layer_identity():
 def test_conversion_resolves_sliding_window_size():
     """A SlidingWindowSpec group carries its window size in tokens;
     subclasses count too."""
-    spec = create_engine_group_infos_from_vllm(
+    spec, _ = create_engine_group_infos_from_vllm(
         MockKVCacheConfig(
             kv_cache_groups=[
                 MockKVCacheGroup(["layer.0"], FullAttentionSpec(block_size=16)),
@@ -207,7 +227,7 @@ def test_conversion_resolves_sliding_window_size():
 def test_conversion_ignores_full_attention_sliding_window():
     """SWA layers managed as full attention (hybrid allocator disabled) are
     not sliding window: vLLM allocates blocks for all tokens."""
-    spec = create_engine_group_infos_from_vllm(
+    spec, _ = create_engine_group_infos_from_vllm(
         MockKVCacheConfig(
             kv_cache_groups=[
                 MockKVCacheGroup(
@@ -225,7 +245,7 @@ def test_conversion_ignores_full_attention_sliding_window():
 def test_conversion_defaults_sliding_window_for_non_sw_spec():
     """Groups whose spec is not a SlidingWindowSpec resolve to
     non-sliding-window."""
-    spec = create_engine_group_infos_from_vllm(
+    spec, _ = create_engine_group_infos_from_vllm(
         MockKVCacheConfig(
             kv_cache_groups=[
                 MockKVCacheGroup(["layer.0"], MockKVCacheSpec(block_size=16))
@@ -241,7 +261,7 @@ def test_conversion_resolves_mamba_align_window():
     """An align-mode Mamba group carries a one-block cross-chunk window
     (sw_size_tokens == block_size), so it becomes a 1-chunk sliding window
     downstream; full attention stays -1."""
-    spec = create_engine_group_infos_from_vllm(
+    spec, _ = create_engine_group_infos_from_vllm(
         MockKVCacheConfig(
             kv_cache_groups=[
                 MockKVCacheGroup(["layer.0"], FullAttentionSpec(block_size=16)),
@@ -257,7 +277,7 @@ def test_conversion_resolves_mamba_align_window():
 def test_conversion_mamba_non_align_not_windowed():
     """Only align mode keeps a reusable per-block snapshot; other Mamba cache
     modes are not treated as a sliding window."""
-    spec = create_engine_group_infos_from_vllm(
+    spec, _ = create_engine_group_infos_from_vllm(
         MockKVCacheConfig(
             kv_cache_groups=[
                 MockKVCacheGroup(
@@ -285,7 +305,7 @@ def test_conversion_uniform_type_specs_resolve_per_layer():
             "layer.1": SlidingWindowSpec(block_size=16, sliding_window=512),
         },
     )
-    spec = create_engine_group_infos_from_vllm(
+    spec, _ = create_engine_group_infos_from_vllm(
         MockKVCacheConfig(
             kv_cache_groups=[MockKVCacheGroup(["layer.0", "layer.1"], uniform_spec)]
         ),
@@ -323,7 +343,7 @@ def test_conversion_mixed_kv_and_mla_groups():
         **_same_shape_caches(["main.0", "main.1"]),
         **_mla_caches(["idx.0", "idx.1"]),
     }
-    spec = create_engine_group_infos_from_vllm(
+    spec, _ = create_engine_group_infos_from_vllm(
         MockKVCacheConfig(
             kv_cache_groups=[
                 MockKVCacheGroup(
@@ -360,7 +380,7 @@ def test_conversion_uniform_group_mixes_kv_and_mla_layouts():
             "idx.1": MLAAttentionSpec(block_size=128),
         },
     )
-    spec = create_engine_group_infos_from_vllm(
+    spec, _ = create_engine_group_infos_from_vllm(
         MockKVCacheConfig(
             kv_cache_groups=[
                 MockKVCacheGroup(["main.0", "main.1", "idx.0", "idx.1"], uniform_spec)
@@ -382,7 +402,7 @@ def test_group_layers_by_identity_uses_per_layer_format():
     layer kv_size=1, splitting them into separate identities -- the per-group
     distinction the single global format cannot express."""
     # First Party
-    from lmcache.v1.kv_layer_groups import group_layers_by_identity
+    from lmcache.v1.common.kv_layer_groups import group_layers_by_identity
 
     kv_caches = [
         torch.randn(2, 32, 16, 8, 64, dtype=torch.bfloat16),  # K+V (rank-5)
@@ -412,7 +432,7 @@ def test_group_layers_by_identity_uses_per_layer_format():
 def test_group_layers_by_identity_rejects_group_idx_length_mismatch():
     """per_layer_engine_group_idx must hold one entry per layer."""
     # First Party
-    from lmcache.v1.kv_layer_groups import group_layers_by_identity
+    from lmcache.v1.common.kv_layer_groups import group_layers_by_identity
 
     kv_caches = [torch.randn(2, 32, 16, 8, 64, dtype=torch.bfloat16)]
     # One layer (one format) but two engine-group ids.
@@ -434,7 +454,7 @@ def test_aux_pools_with_one_block_size_share_engine_and_kernel_group():
     caches["cb.aux_pool.16"] = torch.randn(4, 16, 8, dtype=torch.float16)
     caches["cb.aux_pool.16.b"] = torch.randn(4, 16, 8, dtype=torch.float16)
 
-    spec = create_engine_group_infos_from_vllm(None, caches)
+    spec, _ = create_engine_group_infos_from_vllm(None, caches)
 
     aux = [g for g in spec if g.extra_object_group_tag]
     assert len(aux) == 1
@@ -453,7 +473,7 @@ def test_aux_pools_with_distinct_block_sizes_get_distinct_groups():
     caches["cb.aux_pool.16"] = torch.randn(4, 16, 8, dtype=torch.float16)
     caches["cb.aux_pool.32"] = torch.randn(4, 16, 8, dtype=torch.float16)
 
-    spec = create_engine_group_infos_from_vllm(None, caches)
+    spec, _ = create_engine_group_infos_from_vllm(None, caches)
 
     aux = sorted(
         (g for g in spec if g.extra_object_group_tag),
@@ -468,7 +488,7 @@ def test_aux_pools_with_distinct_block_sizes_get_distinct_groups():
 def test_conversion_scales_attention_tokens_per_block_under_dcp():
     """tokens_per_block sizes each rank's memory object; unscaled it would
     be dcp times too large."""
-    spec = create_engine_group_infos_from_vllm(
+    spec, _ = create_engine_group_infos_from_vllm(
         MockKVCacheConfig(
             kv_cache_groups=[
                 MockKVCacheGroup(["layer.0"], FullAttentionSpec(block_size=16)),
@@ -493,13 +513,185 @@ def test_conversion_tokens_per_block_unscaled_without_dcp():
     )
     caches = ["layer.0", "layer.1"]
 
-    default = create_engine_group_infos_from_vllm(groups, _same_shape_caches(caches))
-    explicit = create_engine_group_infos_from_vllm(
+    default, _ = create_engine_group_infos_from_vllm(groups, _same_shape_caches(caches))
+    explicit, _ = create_engine_group_infos_from_vllm(
         groups, _same_shape_caches(caches), dcp_size=1
     )
 
     assert [g.tokens_per_block for g in default] == [16, 16]
     assert [g.tokens_per_block for g in explicit] == [16, 16]
+
+
+class FullAttentionManager:
+    pass
+
+
+class SlidingWindowManager:
+    pass
+
+
+class MambaManager:
+    pass
+
+
+class ChunkedLocalAttentionManager:
+    pass
+
+
+class CircularBufferManager:
+    pass
+
+
+@dataclass
+class KVCacheGroup:
+    """Double of vLLM's ``KVCacheGroup`` after vllm-project/vllm#61452: layers
+    keep their own specs, and the policy lives on ``manager_config``."""
+
+    kv_cache_specs: "dict[str, object]"
+    manager_cls: type
+    block_size: int
+    params: object = field(default_factory=SimpleNamespace)
+    dcp_sharded: bool = True
+    prefix_cacheable: bool = True
+
+    @property
+    def manager_config(self) -> SimpleNamespace:
+        return SimpleNamespace(manager_cls=self.manager_cls, params=self.params)
+
+    @property
+    def layer_names(self) -> list[str]:
+        return list(self.kv_cache_specs)
+
+    @property
+    def distinct_specs(self) -> tuple[object, ...]:
+        return tuple(self.kv_cache_specs.values())
+
+
+def test_conversion_reads_kv_cache_group_manager_config() -> None:
+    """The window, the Mamba mode and scratch groups come from the manager
+    config; the spec's own Mamba mode is ignored."""
+    groups = [
+        KVCacheGroup({"layer.0": AttentionSpec(16)}, FullAttentionManager, 16),
+        KVCacheGroup(
+            {"layer.1": AttentionSpec(16)},
+            SlidingWindowManager,
+            16,
+            SimpleNamespace(sliding_window=64),
+        ),
+        KVCacheGroup(
+            {"layer.2": MambaSpec(16, mamba_cache_mode="none")},
+            MambaManager,
+            16,
+            SimpleNamespace(mamba_cache_mode="align"),
+            dcp_sharded=False,
+        ),
+        KVCacheGroup(
+            {"layer.3": AttentionSpec(16)},
+            CircularBufferManager,
+            16,
+            prefix_cacheable=False,
+        ),
+    ]
+    names = ["layer.0", "layer.1", "layer.2", "layer.3"]
+
+    spec, _ = create_engine_group_infos_from_vllm(
+        SimpleNamespace(kv_cache_groups=groups, num_blocks=32),
+        _same_shape_caches(names),
+        dcp_size=2,
+    )
+
+    assert [g.engine_group_id for g in spec] == [0, 1, 2]
+    assert [g.sw_size_tokens for g in spec] == [-1, 64, 16]
+    assert [g.tokens_per_block for g in spec] == [32, 32, 16]
+    assert [g.recurrent_state for g in spec] == [False, False, True]
+
+
+@pytest.mark.parametrize("prefix_caching", [True, False], ids=["on", "off"])
+def test_conversion_reads_mamba_prefix_caching_without_cache_mode(
+    prefix_caching: bool,
+) -> None:
+    """vLLM after vllm-project/vllm#63830 has no ``mamba_cache_mode``; a Mamba
+    group snapshots its state exactly when prefix caching is on."""
+    groups = [
+        KVCacheGroup({"layer.0": AttentionSpec(16)}, FullAttentionManager, 16),
+        KVCacheGroup(
+            {"layer.1": MambaSpec(16, mamba_cache_mode="none")},
+            MambaManager,
+            16,
+            SimpleNamespace(enable_prefix_caching=prefix_caching),
+            dcp_sharded=False,
+        ),
+    ]
+
+    spec, _ = create_engine_group_infos_from_vllm(
+        SimpleNamespace(kv_cache_groups=groups, num_blocks=32),
+        _same_shape_caches(["layer.0", "layer.1"]),
+    )
+
+    assert [g.recurrent_state for g in spec] == [False, prefix_caching]
+    assert spec[1].sw_size_tokens == (16 if prefix_caching else -1)
+
+
+_ATTENTION_ONLY = SimpleNamespace(
+    kv_cache_groups=[
+        KVCacheGroup({"layer.0": AttentionSpec(16)}, FullAttentionManager, 16)
+    ]
+)
+_WITH_MAMBA = SimpleNamespace(
+    kv_cache_groups=[
+        KVCacheGroup({"layer.0": AttentionSpec(16)}, FullAttentionManager, 16),
+        KVCacheGroup({"layer.1": MambaSpec(16)}, MambaManager, 16),
+    ]
+)
+
+
+@pytest.mark.parametrize(
+    "cache_config,kv_cache_config,expected",
+    [
+        pytest.param(
+            SimpleNamespace(mamba_cache_mode="align", enable_prefix_caching=False),
+            _WITH_MAMBA,
+            "align",
+            id="legacy-field-wins",
+        ),
+        pytest.param(
+            SimpleNamespace(mamba_cache_mode="none", enable_prefix_caching=True),
+            _WITH_MAMBA,
+            "none",
+            id="legacy-none",
+        ),
+        pytest.param(
+            SimpleNamespace(enable_prefix_caching=True),
+            _WITH_MAMBA,
+            "align",
+            id="mamba-on",
+        ),
+        pytest.param(
+            SimpleNamespace(enable_prefix_caching=False),
+            _WITH_MAMBA,
+            "none",
+            id="mamba-off",
+        ),
+        pytest.param(
+            SimpleNamespace(enable_prefix_caching=True),
+            _ATTENTION_ONLY,
+            "none",
+            id="attention-only-on",
+        ),
+        pytest.param(
+            SimpleNamespace(enable_prefix_caching=True), None, "none", id="no-groups"
+        ),
+    ],
+)
+def test_vllm_mamba_cache_mode(
+    cache_config: SimpleNamespace, kv_cache_config: object, expected: str
+) -> None:
+    """Older vLLM reports the mode; newer vLLM implies align from prefix
+    caching when a KV cache group holds Mamba layers, and ``"none"``
+    otherwise."""
+    vllm_config = SimpleNamespace(cache_config=cache_config)
+
+    assert vllm_mamba_cache_mode(vllm_config, kv_cache_config) == expected
 
 
 @dataclass
@@ -568,7 +760,7 @@ def test_conversion_excludes_scratch_group_layers(
     assert get_tokens_per_block(ring, 1) == 0
     assert get_tokens_per_block(MockKVCacheSpec(block_size=8), 1) == 8
 
-    spec = create_engine_group_infos_from_vllm(
+    spec, _ = create_engine_group_infos_from_vllm(
         MockKVCacheConfig(
             kv_cache_groups=[
                 MockKVCacheGroup(["layer.0"], FullAttentionSpec(block_size=1600)),
@@ -599,7 +791,7 @@ def test_conversion_skips_format_discovery_for_scratch_layers(
     kv_caches = _same_shape_caches(["layer.0"])
     kv_caches["layer.1"] = ring_cache
 
-    spec = create_engine_group_infos_from_vllm(
+    spec, _ = create_engine_group_infos_from_vllm(
         MockKVCacheConfig(
             kv_cache_groups=[
                 MockKVCacheGroup(["layer.0"], FullAttentionSpec(block_size=16)),
@@ -617,7 +809,7 @@ def test_conversion_marks_tp_replicated_groups():
     """A group whose spec declares full tensor-parallel replication
     (``max_tp_shards == 1``) carries the caller's replica count; any other
     group carries 1."""
-    infos = create_engine_group_infos_from_vllm(
+    infos, _ = create_engine_group_infos_from_vllm(
         MockKVCacheConfig(
             kv_cache_groups=[
                 MockKVCacheGroup(
@@ -643,7 +835,7 @@ def test_conversion_mixed_uniform_group_replicates_only_its_mla_layers():
     ``UniformTypeKVCacheSpecs`` group. They split into separate kernel groups
     by tensor shape, and only the MLA kernel group is replicated."""
     kv_caches = {**_same_shape_caches(["attn.0"]), **_mla_caches(["mla.0"])}
-    infos = create_engine_group_infos_from_vllm(
+    infos, _ = create_engine_group_infos_from_vllm(
         MockKVCacheConfig(
             kv_cache_groups=[
                 MockKVCacheGroup(
@@ -675,7 +867,7 @@ def test_conversion_mixed_uniform_group_replicates_only_its_mla_layers():
 def test_conversion_mla_spec_without_max_tp_shards_is_replicated():
     """An MLA spec that leaves ``max_tp_shards`` unset is still one latent
     head held in full on every TP rank, so it is tagged like a declared one."""
-    infos = create_engine_group_infos_from_vllm(
+    infos, _ = create_engine_group_infos_from_vllm(
         MockKVCacheConfig(
             kv_cache_groups=[
                 MockKVCacheGroup(["mla.0"], MLAAttentionSpec(block_size=16)),
@@ -692,7 +884,7 @@ def test_conversion_mla_spec_without_max_tp_shards_is_replicated():
 def test_conversion_partial_tp_sharding_is_not_replicated():
     """Only full replication shares an object: a cache split into fewer
     shards than ranks is still stored per rank."""
-    infos = create_engine_group_infos_from_vllm(
+    infos, _ = create_engine_group_infos_from_vllm(
         MockKVCacheConfig(
             kv_cache_groups=[
                 MockKVCacheGroup(
@@ -711,7 +903,7 @@ def test_conversion_partial_tp_sharding_is_not_replicated():
 def test_conversion_pure_mla_model_replicates_every_group():
     """A model whose every layer is MLA has no sharded group: all of its KV is
     keyed once per TP group, sharded only by DCP."""
-    infos = create_engine_group_infos_from_vllm(
+    infos, _ = create_engine_group_infos_from_vllm(
         MockKVCacheConfig(
             kv_cache_groups=[
                 MockKVCacheGroup(
@@ -726,3 +918,198 @@ def test_conversion_pure_mla_model_replicates_every_group():
     )
 
     assert [(group.tp_replicas, group.dcp_shards) for group in infos] == [(8, 2)]
+
+
+def test_conversion_reports_kernel_paged_group_per_page():
+    """A group whose tensor holds two pages per vLLM block ID (the backend
+    paged it below the block size) is reported per page, so LMCache sees an
+    ordinary group; the full-attention group keeps its block size."""
+    caches = {
+        "full.0": _paged_cache(num_pages=32, page_tokens=16),
+        "swa.0": _paged_cache(num_pages=64, page_tokens=8),
+    }
+    config = MockKVCacheConfig(
+        kv_cache_groups=[
+            MockKVCacheGroup(["full.0"], FullAttentionSpec(block_size=16)),
+            MockKVCacheGroup(
+                ["swa.0"], SlidingWindowSpec(block_size=16, sliding_window=64)
+            ),
+        ],
+        num_blocks=32,
+    )
+
+    infos, pages_per_block = create_engine_group_infos_from_vllm(config, caches)
+
+    assert [info.tokens_per_block for info in infos] == [16, 8]
+    assert [info.sw_size_tokens for info in infos] == [-1, 64]
+    assert pages_per_block == [1, 2]
+
+
+def test_conversion_reports_kernel_paged_manager_config_group_per_page():
+    """A KVCacheGroup with a manager config carries its block size on the
+    group instead of a spec; kernel pages are still detected against it."""
+    config = SimpleNamespace(
+        kv_cache_groups=[
+            KVCacheGroup({"layer.0": AttentionSpec(16)}, FullAttentionManager, 16)
+        ],
+        num_blocks=32,
+    )
+    caches = {"layer.0": _paged_cache(num_pages=64, page_tokens=8)}
+
+    infos, pages_per_block = create_engine_group_infos_from_vllm(config, caches)
+
+    assert [info.tokens_per_block for info in infos] == [8]
+    assert pages_per_block == [2]
+
+
+def test_conversion_keeps_slot_compressed_group_per_block():
+    """One page per block ID with fewer slots than tokens is slot compression,
+    not kernel paging, so tokens_per_block stays at the block size."""
+    config = MockKVCacheConfig(
+        kv_cache_groups=[
+            MockKVCacheGroup(["layer.0"], FullAttentionSpec(block_size=16)),
+        ],
+        num_blocks=32,
+    )
+    caches = {"layer.0": _paged_cache(num_pages=32, page_tokens=8)}
+
+    infos, pages_per_block = create_engine_group_infos_from_vllm(config, caches)
+
+    assert [info.tokens_per_block for info in infos] == [16]
+    assert pages_per_block == [1]
+
+
+@pytest.mark.parametrize(
+    ("num_pages", "page_tokens"),
+    [
+        # Two pages per block ID that do not tile its 16 tokens.
+        (64, 4),
+        # A page count that is not a multiple of the block-ID count.
+        (48, 8),
+    ],
+)
+def test_conversion_rejects_unmappable_page_count(num_pages, page_tokens):
+    """A tensor that holds neither one page per block ID nor whole pages tiling
+    each block cannot be addressed by the IDs vLLM sends; registration fails
+    rather than storing or restoring the wrong KV."""
+    config = MockKVCacheConfig(
+        kv_cache_groups=[
+            MockKVCacheGroup(["layer.0"], FullAttentionSpec(block_size=16)),
+        ],
+        num_blocks=32,
+    )
+    caches = {"layer.0": _paged_cache(num_pages, page_tokens)}
+
+    with pytest.raises(ValueError, match="tensor pages"):
+        create_engine_group_infos_from_vllm(config, caches)
+
+
+def test_conversion_kernel_paged_group_under_dcp():
+    """Under DCP a block ID spans block_size * dcp_size tokens; a kernel-paged
+    group divides that span by its page count."""
+    config = MockKVCacheConfig(
+        kv_cache_groups=[
+            MockKVCacheGroup(["layer.0"], FullAttentionSpec(block_size=16)),
+        ],
+        num_blocks=32,
+    )
+    caches = {"layer.0": _paged_cache(num_pages=64, page_tokens=8)}
+
+    infos, pages_per_block = create_engine_group_infos_from_vllm(
+        config, caches, dcp_size=2
+    )
+
+    assert [info.tokens_per_block for info in infos] == [16]
+    assert pages_per_block == [2]
+
+
+def test_kernel_pages_per_block_without_config_is_one():
+    """Without a vLLM config every group has one page per block ID."""
+    _, pages_per_block = create_engine_group_infos_from_vllm(
+        None, _same_shape_caches(["layer.0", "layer.1"])
+    )
+
+    assert pages_per_block == [1]
+
+
+def test_expand_block_ids_to_kernel_pages():
+    """Block b covers pages b*k .. b*k+k-1, as vLLM's block table maps it."""
+    assert expand_block_ids_to_kernel_pages([3, 7], 2) == [6, 7, 14, 15]
+    assert expand_block_ids_to_kernel_pages([1, 2], 4) == [4, 5, 6, 7, 8, 9, 10, 11]
+
+
+def test_expand_block_ids_to_kernel_pages_keeps_null_block_null():
+    """The null block expands to null page IDs only, so a chunk of dropped
+    blocks still reads as all-null."""
+    assert expand_block_ids_to_kernel_pages([0, 0, 3], 2) == [0, 0, 0, 0, 6, 7]
+
+
+def test_expand_block_ids_to_kernel_pages_one_page_is_identity():
+    """With one page per block ID the IDs pass through as a new list."""
+    block_ids = [0, 5, 9]
+
+    pages = expand_block_ids_to_kernel_pages(block_ids, 1)
+
+    assert pages == block_ids
+    assert pages is not block_ids
+
+
+def test_null_block_id_matches_vllm():
+    """The connector's null block ID mirrors vLLM's; skipped without vLLM."""
+    backends_utils = pytest.importorskip("vllm.v1.attention.backends.utils")
+
+    assert VLLM_NULL_BLOCK_ID == backends_utils.NULL_BLOCK_ID
+
+
+@dataclass
+class BoundedReplaySlidingWindowSpec(SlidingWindowSpec):
+    """DeepSeek-V4.1 bounded-replay SWA: vLLM does not prefix-cache it."""
+
+    @property
+    def prefix_cacheable(self) -> bool:
+        return False
+
+
+@pytest.mark.parametrize(
+    "group,expected",
+    [
+        (MockKVCacheGroup(["l"], FullAttentionSpec(16)), False),
+        (MockKVCacheGroup(["l"], SlidingWindowSpec(16, 64)), True),
+        (MockKVCacheGroup(["l"], SlidingWindowMLASpec(16, 64)), True),
+        (MockKVCacheGroup(["l"], ChunkedLocalAttentionSpec(16, 64)), True),
+        (MockKVCacheGroup(["l"], MambaSpec(16)), True),
+        (
+            MockKVCacheGroup(
+                ["l"], UniformTypeKVCacheSpecs(16, {"l": SlidingWindowSpec(16, 64)})
+            ),
+            True,
+        ),
+        (MockKVCacheGroup(["l"], BoundedReplaySlidingWindowSpec(16, 64)), False),
+        (KVCacheGroup({"l": AttentionSpec(16)}, FullAttentionManager, 16), False),
+        (KVCacheGroup({"l": AttentionSpec(16)}, SlidingWindowManager, 16), True),
+        (
+            KVCacheGroup(
+                {"l": ChunkedLocalAttentionSpec(16, 64)},
+                ChunkedLocalAttentionManager,
+                16,
+            ),
+            True,
+        ),
+        (KVCacheGroup({"l": MambaSpec(16)}, MambaManager, 16), True),
+        (
+            KVCacheGroup(
+                {"l": AttentionSpec(16)},
+                SlidingWindowManager,
+                16,
+                prefix_cacheable=False,
+            ),
+            False,
+        ),
+    ],
+)
+def test_windowed_group_matches_vllm_offloading_sliding_window_groups(
+    group: object, expected: bool
+) -> None:
+    """Prefix-cacheable sliding-window, chunked-local and Mamba groups are
+    windowed, in both vLLM group forms; full attention and scratch are not."""
+    assert is_windowed_group(group) is expected
