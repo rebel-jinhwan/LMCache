@@ -43,27 +43,6 @@ runtime, see :doc:`compatibility` before installing.
 
                                 uv pip install lmcache[nixl]
 
-                    .. tab-item:: CUDA 12.9
-
-                        The CUDA 12.9 wheel is published to a dedicated
-                        `GitHub Release <https://github.com/LMCache/LMCache/releases>`__ rather than PyPI.
-                        Each release includes wheels for Linux x86_64 and ARM64.
-
-                        .. code-block:: bash
-
-                            uv venv --python 3.12
-                            source .venv/bin/activate
-                            VERSION=0.4.3  # replace with target release
-                            uv pip install lmcache==${VERSION} \
-                                --extra-index-url https://download.pytorch.org/whl/cu129 \
-                                --find-links https://github.com/LMCache/LMCache/releases/expanded_assets/v${VERSION}-cu129 \
-                                --index-strategy unsafe-best-match
-
-                        .. note::
-
-                            ``--extra-index-url https://download.pytorch.org/whl/cu129`` ensures the CUDA 12.9
-                            build of PyTorch is resolved. Without it, pip may select a mismatched CUDA variant.
-
                     .. tab-item:: ROCm / torch 2.13
 
                         The ROCm wheel targets AMD Instinct **gfx942** (MI300X / MI325X) and
@@ -252,6 +231,11 @@ runtime, see :doc:`compatibility` before installing.
                             versions, build from source as described in
                             :doc:`/platform/devices/rbln/index`.
 
+                    .. tab-item:: Ascend NPU
+
+                        No prebuilt wheel is published. Install from source
+                        as shown in the **From Source** tab.
+
             .. tab-item:: Nightly
 
                 Nightly wheels are built from the latest ``dev`` branch each day at 07:30 UTC
@@ -269,17 +253,6 @@ runtime, see :doc:`compatibility` before installing.
                             uv pip install lmcache --pre \
                                 --extra-index-url https://download.pytorch.org/whl/cu130 \
                                 --find-links https://github.com/LMCache/LMCache/releases/expanded_assets/nightly \
-                                --index-strategy unsafe-best-match
-
-                    .. tab-item:: CUDA 12.9
-
-                        .. code-block:: bash
-
-                            uv venv --python 3.12
-                            source .venv/bin/activate
-                            uv pip install lmcache --pre \
-                                --extra-index-url https://download.pytorch.org/whl/cu129 \
-                                --find-links https://github.com/LMCache/LMCache/releases/expanded_assets/nightly-cu129 \
                                 --index-strategy unsafe-best-match
 
                     .. tab-item:: ROCm 7.2
@@ -331,27 +304,6 @@ runtime, see :doc:`compatibility` before installing.
                             uv pip install vllm  # pulls in required torch version (cu13)
                             uv pip install -e . --no-build-isolation
 
-                    .. tab-item:: CUDA 12.9
-
-                        .. code-block:: bash
-
-                            git clone https://github.com/LMCache/LMCache.git
-                            cd LMCache
-
-                            uv venv --python 3.12
-                            source .venv/bin/activate
-
-                            uv pip install -r requirements/build.txt
-                            # Pin vLLM (and torch) to the cu12.9 wheel index so the local
-                            # CUDA 12 toolchain matches what the extensions are built against.
-                            uv pip install vllm \
-                                --extra-index-url https://download.pytorch.org/whl/cu129 \
-                                --index-strategy unsafe-best-match
-                            # LMCACHE_CUDA_MAJOR=12 makes setup.py pick cupy-cuda12x
-                            # for install_requires instead of the cu13 default.
-                            LMCACHE_CUDA_MAJOR=12 \
-                                uv pip install -e . --no-build-isolation
-
                     .. tab-item:: ROCm
 
                         .. code-block:: bash
@@ -388,6 +340,10 @@ runtime, see :doc:`compatibility` before installing.
                         is missing, the helper below installs a compiler matching the
                         installed runtime without upgrading it. Run the helper as root
                         in the container, or with ``sudo`` on a host.
+                        For ``intel-sycl-rt``, it prefers an exact compiler release,
+                        falling back to the newest available patch not newer than the
+                        runtime within the same major/minor release. A dpkg-managed
+                        runtime still requires an exact package version match.
 
                         .. code-block:: bash
 
@@ -459,6 +415,24 @@ runtime, see :doc:`compatibility` before installing.
                             SETUPTOOLS_SCM_PRETEND_VERSION="${BASE_VERSION}+maca${MACA_AI_VERSION:-0.0.0.0}" \
                             BUILD_WITH_MACA=1 pip install --no-deps --no-build-isolation -e .
 
+                    .. tab-item:: Ascend NPU
+
+                        .. code-block:: bash
+
+                            git clone https://github.com/LMCache/LMCache.git
+                            cd LMCache
+
+                            pip install -r requirements/build.txt
+                            TORCH_DEVICE_BACKEND_AUTOLOAD=0 pip install -v --no-build-isolation -e .
+                            cd ..
+
+                            git clone --recurse-submodules https://github.com/LMCache/LMCache-Ascend.git
+                            cd LMCache-Ascend
+                            pip install -v --no-build-isolation -e .
+
+                        See :doc:`/platform/devices/npu/index` for the
+                        prerequisites and build notes.
+
 
     .. tab-item:: Docker
 
@@ -474,27 +448,23 @@ runtime, see :doc:`compatibility` before installing.
 
                             docker pull lmcache/vllm-openai
 
-                    .. tab-item:: CUDA 12.9
-
-                        .. code-block:: bash
-
-                            docker pull lmcache/vllm-openai:latest-cu129
-
             .. tab-item:: Nightly
 
                 .. tab-set::
 
-                    .. tab-item:: CUDA 13.0
+                    .. tab-item:: CUDA 13.2
 
                         .. code-block:: bash
 
                             docker pull lmcache/vllm-openai:latest-nightly
 
-                    .. tab-item:: CUDA 12.9
-
-                        .. code-block:: bash
-
-                            docker pull lmcache/vllm-openai:latest-nightly-cu129
+                        The nightly image follows vLLM main, which is built
+                        with CUDA 13.2. The host needs NVIDIA driver 595.45.04
+                        or newer, the driver NVIDIA lists for CUDA 13.2 in the
+                        `CUDA Toolkit release notes <https://docs.nvidia.com/cuda/archive/13.2.0/cuda-toolkit-release-notes/index.html#cuda-driver>`_;
+                        install it on the host. On a 580.x driver, some
+                        models fail to load with ``the provided PTX was
+                        compiled with an unsupported toolchain``.
 
             .. tab-item:: SGLang
 

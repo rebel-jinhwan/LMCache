@@ -24,7 +24,6 @@ from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
 from tests.v1.distributed.utils import ROUND_ROBIN_WRITE_POLICY, single_row_spec
 import lmcache.v1.distributed.storage_manager as storage_module
 
-pytestmark = pytest.mark.no_shared_allocator
 LAYOUT = MemoryLayoutDesc([torch.Size([4096])], [torch.uint8])
 
 
@@ -168,6 +167,8 @@ def test_affinity_binds_first_dram_l1_after_devdax(tmp_path: Path) -> None:
             ]
         )
         + ["--l2-adapter", json.dumps({"type": "fs", "base_path": str(archive)})]
+        # The usage check expects loaded keys to leave L1 after the read.
+        + ["--l2-prefetch-policy", "skip_l1"]
     )
     # Alternate placement: keys 0 and 2 land in Device-DAX, key 1 in the DRAM
     # L1 the adapter is bound to, so exactly one object is archived.

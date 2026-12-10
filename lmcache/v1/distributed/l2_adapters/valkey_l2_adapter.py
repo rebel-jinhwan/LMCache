@@ -3,10 +3,12 @@
 Valkey L2 adapter backed by the official ``valkey-glide`` sync client.
 
 Supports both standalone (``GlideClient``) and Valkey Cluster
-(``GlideClusterClient``) topologies via the ``cluster_mode`` field, and two
-transports via ``transport``: ``"tcp"`` (default) carries values in the RESP
-stream; ``"rdma"`` moves them between the L1 arena and a node running the
-valkey-large-object module (see ``ValkeyRdmaWorkerPool``). The
+(``GlideClusterClient``) topologies via the ``cluster_mode`` field, and three
+transports via ``transport``: ``"tcp"`` (default) stores plain strings with
+SET/GET; ``"rdma"`` moves values between the L1 arena and a node running the
+valkey-large-object module (see ``ValkeyRdmaWorkerPool``); ``"blob-tcp"``
+stores the same module objects over the RESP stream, with no fabric (see
+``ValkeyBlobTcpWorkerPool``). The
 sync glide client is used (rather than async) because it is the only
 glide API that supports copy-reduced SET (``bytearray``/``memoryview``
 args) and buffer GET — async glide adds an unavoidable intermediate
@@ -31,6 +33,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional, Union
 import functools
+import os
 import threading
 
 if TYPE_CHECKING:
@@ -39,7 +42,7 @@ if TYPE_CHECKING:
 
 # First Party
 from lmcache.lmcache_native import Bitmap
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import (
     MemoryLayoutDesc,
     MemoryResidency,
@@ -62,6 +65,9 @@ from lmcache.v1.distributed.l2_adapters.factory import (
 from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (
     _object_key_to_string,
 )
+from lmcache.v1.distributed.l2_adapters.valkey.blob_tcp_worker_pool import (
+    ValkeyBlobTcpWorkerPool,
+)
 from lmcache.v1.distributed.l2_adapters.valkey.rdma_worker_pool import (
     RDMA_PROVIDERS,
     ValkeyRdmaWorkerPool,
@@ -78,8 +84,8 @@ DEFAULT_REQUEST_TIMEOUT_SECS: float = 5.0
 #: Default initial-connection timeout (seconds).
 DEFAULT_CONNECTION_TIMEOUT_SECS: float = 10.0
 
-#: How values move between L1 and the server.
-TRANSPORTS: tuple[str, ...] = ("tcp", "rdma")
+#: Which server commands store each chunk.
+TRANSPORTS: tuple[str, ...] = ("tcp", "rdma", "blob-tcp")
 DEFAULT_RDMA_PROVIDER: str = "efa-direct"
 
 # Separator used to join ``key_prefix`` and the standard wire key. Mirrors
@@ -179,14 +185,17 @@ class ValkeyL2AdapterConfig(L2AdapterConfigBase):
         writes keys with no expiry. Enables server-side time-based expiry
         (required by ``volatile-*`` policies). Do not combine with
         ``max_capacity_gb > 0``.
-      * ``transport``: ``"tcp"`` (default) carries values in the RESP
-        stream. ``"rdma"`` moves them by RDMA between the L1 arena and a
+      * ``transport``: ``"tcp"`` (default) stores plain strings with
+        SET/GET. ``"rdma"`` moves values by RDMA between the L1 arena and a
         node running the valkey-large-object module; needs
         ``valkey-glide-sync`` with RDMA support, libfabric, and the L1
-        memory descriptor. Each transport stores its own key type, so use
-        one per ``key_prefix``. Over RDMA, ``ttl_seconds`` costs a separate
-        ``EXPIRE`` per store and ``request_timeout`` does not bound a
-        transfer.
+        memory descriptor. ``"blob-tcp"`` stores the same module objects
+        with ``BLOB.TCP_SET``/``BLOB.TCP_GET`` over the RESP stream; needs
+        only the module. ``rdma`` and ``blob-tcp`` can share a
+        ``key_prefix``; never use ``tcp`` on the same prefix as either. On
+        both module transports ``ttl_seconds`` costs a separate ``EXPIRE``
+        per store. ``request_timeout`` does not bound an RDMA transfer but
+        does bound a ``blob-tcp`` request, value included.
       * ``rdma_provider``: ``"efa-direct"`` (default) for EFA hardware, or
         ``"tcp"`` for libfabric's software provider (development and
         tests). RDMA only.
@@ -236,7 +245,7 @@ class ValkeyL2AdapterConfig(L2AdapterConfigBase):
                 ``volatile-*`` policies). Do not combine with
                 ``max_capacity_gb > 0`` (logs a warning; see the design
                 doc's eviction section).
-            transport: ``"tcp"`` or ``"rdma"``.
+            transport: ``"tcp"``, ``"rdma"`` or ``"blob-tcp"``.
             rdma_provider: ``"efa-direct"`` or ``"tcp"``; RDMA only.
             rdma_interface: Optional fabric domain or domains; each must be
                 a non-empty string. RDMA only.
@@ -359,8 +368,15 @@ class ValkeyL2AdapterConfig(L2AdapterConfigBase):
         startup_nodes = _parse_startup_nodes(d.get("startup_nodes"))
 
         cluster_mode = bool(d.get("cluster_mode", False))
-        username = str(d.get("username", ""))
-        password = str(d.get("password", ""))
+        # Config/JSON takes precedence; env vars serve as defaults so that
+        # secrets can be injected by the orchestrator without appearing in
+        # command-line arguments or config files (mirrors RESP adapter).
+        username = str(d.get("username", "")) or os.environ.get(
+            "LMCACHE_VALKEY_USERNAME", ""
+        )
+        password = str(d.get("password", "")) or os.environ.get(
+            "LMCACHE_VALKEY_PASSWORD", ""
+        )
         key_prefix = str(d.get("key_prefix", ""))
 
         num_workers_raw = d.get("num_workers", 8)
@@ -436,8 +452,10 @@ class ValkeyL2AdapterConfig(L2AdapterConfigBase):
             "standalone mode only the first entry is used.\n"
             "- cluster_mode (bool, default false): use "
             "GlideClusterClient when true.\n"
-            "- username (str, default empty): auth username.\n"
-            "- password (str, default empty): auth password.\n"
+            "- username (str, default empty): auth username "
+            "(overridden by LMCACHE_VALKEY_USERNAME env var when empty).\n"
+            "- password (str, default empty): auth password "
+            "(overridden by LMCACHE_VALKEY_PASSWORD env var when empty).\n"
             "- key_prefix (str, default empty): deployment namespace "
             "joined with each key by '@'. Must not contain '@'.\n"
             "- num_workers (int, default 8): worker thread count "
@@ -460,14 +478,21 @@ class ValkeyL2AdapterConfig(L2AdapterConfigBase):
             "- transport (str, default 'tcp'): 'rdma' moves values by RDMA "
             "between the L1 arena and a node running the valkey-large-object "
             "module (needs valkey-glide-sync with RDMA support and libfabric). "
-            "Each transport stores its own key type; use one per key_prefix.\n"
+            "'blob-tcp' stores the same module objects over the RESP stream "
+            "(needs only the module). 'tcp' stores plain strings; 'rdma' and "
+            "'blob-tcp' can share a key_prefix, but never use 'tcp' on the same "
+            "prefix as either.\n"
             "- rdma_provider (str, default 'efa-direct'): 'efa-direct' for "
             "EFA hardware, or 'tcp' for libfabric's software provider "
             "(development and tests only). RDMA only.\n"
             "- rdma_interface (str or list of str, optional): fabric domain or "
             "domains to open on a host with more than one card; workers are "
             "spread across a list round-robin. Omit to let the provider "
-            "choose. RDMA only."
+            "choose. RDMA only.\n\n"
+            "Environment variable defaults (read at config parse time, "
+            "overridden by explicit JSON values):\n"
+            "- LMCACHE_VALKEY_USERNAME: default auth username\n"
+            "- LMCACHE_VALKEY_PASSWORD: default auth password"
         )
 
 
@@ -549,8 +574,9 @@ class ValkeyL2Adapter(L2AdapterInterface):
         Raises:
             ValueError: If the RDMA transport is configured without a valid
                 L1 memory descriptor.
-            RuntimeError: If the glide client cannot do RDMA on this machine
-                or a connection fails.
+            RuntimeError: If the glide client cannot do RDMA on this machine,
+                the ``blob-tcp`` transport finds the valkey-large-object
+                module missing or disabled, or a connection fails.
         """
         if config.uses_rdma:
             if l1_memory_desc is None:
@@ -608,6 +634,8 @@ class ValkeyL2Adapter(L2AdapterInterface):
 
     def _create_pool(self, config: ValkeyL2AdapterConfig) -> ValkeyWorkerPool:
         """Build the worker pool for the configured transport."""
+        if config.transport == "blob-tcp":
+            return ValkeyBlobTcpWorkerPool(**self._pool_kwargs(config))
         if not config.uses_rdma:
             return ValkeyWorkerPool(**self._pool_kwargs(config))
         assert self._l1_memory_desc is not None  # checked in __init__

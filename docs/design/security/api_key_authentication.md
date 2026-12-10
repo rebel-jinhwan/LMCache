@@ -1,7 +1,7 @@
 # API-key authentication
 
 LMCache services share transport-neutral API-key loading and verification from
-`lmcache.security.api_key`. Protocol adapters are responsible for extracting a
+`lmcache.v1.common.security.api_key`. Protocol adapters are responsible for extracting a
 credential from their wire format and passing only the token to
 `APIKeyVerifier.verify_token()`.
 
@@ -38,10 +38,11 @@ routes and disabled-auth behavior remain unchanged. Key-file validation uses
 common error messages, and comparisons use UTF-8 bytes so non-ASCII input
 does not raise a comparison error.
 
-`lmcache.v1.multiprocess.transport.auth` supplies request-transport key loading
-for ZMQ and gRPC adapters. Accepted server keys are cumulative, while a client
+`lmcache.v1.transport.auth` supplies request-transport key loading
+for the gRPC adapters. Accepted server keys are cumulative, while a client
 sends one explicit key or one environment-supplied key. This helper does not
-enable authentication on any transport by itself.
+enable authentication on any transport by itself. Authentication remains
+disabled when the server has no keys.
 
 gRPC carries a credential as Bearer metadata. A server interceptor rejects
 invalid metadata before protobuf deserialization and handler dispatch; a
@@ -53,12 +54,8 @@ the accepted keys to pygrpc-native, which checks the Bearer metadata in Rust
 before the method lookup. Calls the native front forwards to its out-of-tree
 gRPC server are therefore authenticated too, and a call to an unknown method
 without a valid key gets UNAUTHENTICATED rather than UNIMPLEMENTED.
-The default insecure channel does not encrypt tokens. Use TLS on untrusted
-networks; mTLS can add certificate-based peer identity independently of the
-API-key verifier.
 
-During the gRPC-only rollout, ZMQ retains its existing unauthenticated wire
-behavior. Server keys still protect HTTP with ZMQ selected; startup emits a
-warning, not an error. ZMQ clients ignore shared key environment variables.
-Explicit credentials are also ignored with a warning so callers can share configuration
-across transports without implying that ZMQ requests are authenticated.
+The default insecure gRPC channel does not encrypt the token or the payload.
+Use a trusted network or an encrypted tunnel. TLS or mTLS can add transport
+encryption and certificate-based peer identity independently of the API-key
+verifier.

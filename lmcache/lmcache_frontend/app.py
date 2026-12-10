@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Standard
+from collections.abc import Collection, Sequence
 from importlib import resources
 from urllib.parse import unquote
 import argparse
@@ -18,16 +19,14 @@ import httpx
 import uvicorn
 
 # First Party
-from lmcache.security.api_key import (
+from lmcache.v1.common.security.api_key import (
     APIKeyVerifier,
     add_api_key_args,
     load_api_keys,
     load_service_api_keys,
 )
-from lmcache.security.http import (
-    HTTPBearerAuthenticationMiddleware,
-    bearer_authorization_header,
-)
+from lmcache.v1.common.security.bearer import bearer_authorization_header
+from lmcache.v1.server_common.security.http import HTTPBearerAuthenticationMiddleware
 
 _PACKAGE = "lmcache.lmcache_frontend"
 FRONTEND_BACKEND_API_KEY_ENV_VAR = "LMCACHE_FRONTEND_BACKEND_API_KEY"
@@ -102,6 +101,51 @@ except ImportError:
 router = APIRouter()
 
 
+def _management_node_location(
+    node_name: str, is_proxy: bool | None, proxy_id: str | None
+) -> tuple[list[dict[str, object]], int]:
+    """Locate exactly one node in an explicitly selected management namespace.
+
+    Args:
+        node_name: Original name of the selected row.
+        is_proxy: True for a top-level proxy, False for a child.
+        proxy_id: Original parent name, required only for a child.
+
+    Returns:
+        The registry-owned node list and the selected node's index.
+
+    Raises:
+        HTTPException: 400 for incomplete or conflicting selectors, 404 when
+            the parent or node is absent, or 409 for an ambiguous identity.
+    """
+    if is_proxy is None:
+        raise HTTPException(
+            status_code=400, detail="is_proxy is required with proxy_id"
+        )
+    if is_proxy:
+        if proxy_id is not None:
+            raise HTTPException(
+                status_code=400, detail="A proxy has no parent selector"
+            )
+        nodes = target_nodes
+    else:
+        if proxy_id is None:
+            raise HTTPException(status_code=400, detail="A child requires proxy_id")
+        parents = [proxy for proxy in target_nodes if proxy["name"] == proxy_id]
+        if not parents:
+            raise HTTPException(status_code=404, detail="Proxy not found")
+        if len(parents) != 1:
+            raise HTTPException(status_code=409, detail="Proxy identity is ambiguous")
+        nodes = parents[0].get("nodes", [])
+
+    matches = [i for i, node in enumerate(nodes) if node["name"] == node_name]
+    if not matches:
+        raise HTTPException(status_code=404, detail="Node not found")
+    if len(matches) != 1:
+        raise HTTPException(status_code=409, detail="Node identity is ambiguous")
+    return nodes, matches[0]
+
+
 class _NodeRegistry:
     """Encapsulates the mutable proxy/node list used by the frontend.
 
@@ -155,6 +199,50 @@ _node_registry = _NodeRegistry()
 # update) keep working unchanged; whole-list replacement MUST go
 # through ``_node_registry.replace`` so all aliases stay in sync.
 target_nodes = _node_registry.nodes
+
+
+def _configured_socket_paths(nodes: list[dict]) -> frozenset[str]:
+    """Return UDS paths from operator node config, including nested children."""
+    socket_paths: set[str] = set()
+    pending = list(nodes)
+    while pending:
+        node = pending.pop()
+        port = str(node.get("port", ""))
+        if "/" in port:
+            socket_paths.add(port)
+        children = node.get("nodes", [])
+        if isinstance(children, list):
+            pending.extend(child for child in children if isinstance(child, dict))
+    return frozenset(socket_paths)
+
+
+def _socket_allowlist(
+    declared: Collection[str], extra: Sequence[str] | None
+) -> frozenset[str]:
+    """Return startup sockets plus comma-separated ``--uds-allowlist`` entries."""
+    return frozenset(declared) | {
+        part.strip()
+        for value in extra or ()
+        for part in value.split(",")
+        if part.strip()
+    }
+
+
+def _socket_allowed(socket_path: str, allowed: Collection[str]) -> bool:
+    """Return whether an entry authorizes this path, including below a directory.
+
+    Both sides use ``realpath``, so ``..`` and symlinks cannot escape it.
+    """
+    resolved = os.path.realpath(socket_path)
+    for entry in allowed:
+        base = os.path.realpath(entry)
+        if resolved == base:
+            return True
+        if entry.endswith("/") or os.path.isdir(base):
+            if os.path.commonpath([resolved, base]) == base:
+                return True
+    return False
+
 
 # Initialize heartbeat service with app context
 heartbeat_service: HeartbeatService = HeartbeatService()
@@ -565,17 +653,51 @@ async def add_node_to_proxy(proxy_name: str, request: Request):
 
 
 @router.put("/api/nodes/{node_name}")
-async def update_node(node_name: str, request: Request):
+async def update_node(
+    node_name: str,
+    request: Request,
+    is_proxy: bool | None = None,
+    proxy_id: str | None = None,
+) -> dict[str, str]:
     """Update a proxy or child node identified by ``node_name``.
 
-    Searches top-level proxies first, then children of every proxy,
-    so both direct proxies and supplier-discovered leaf nodes can be
-    updated through the same endpoint (mirrors ``proxy_request_by_name``).
+    Args:
+        node_name: Original name, before any rename in the request body.
+        request: JSON node configuration with name, host and port.
+        is_proxy: Optional query selector: True for a proxy, False for a child.
+        proxy_id: Original parent name, required with is_proxy=False.
+
+    Returns:
+        Success status and a message identifying a proxy or child update.
+
+    Raises:
+        HTTPException: 400 for invalid input or selectors, 404 for an absent
+            target, 409 for ambiguous scoped identity or a scoped rename
+            collision, or 500 for an unexpected failure.
+
+    With no selectors, preserves the legacy proxy-first lookup. Scoped calls
+    never fall back to another namespace and do not move children between
+    parents. A proxy's children are retained when omitted from the body.
     """
     try:
         updated_node = await request.json()
         if not validate_node(updated_node):
             raise HTTPException(status_code=400, detail="Invalid node format")
+
+        if is_proxy is not None or proxy_id is not None:
+            nodes, index = _management_node_location(node_name, is_proxy, proxy_id)
+            if any(
+                i != index and node["name"] == updated_node["name"]
+                for i, node in enumerate(nodes)
+            ):
+                raise HTTPException(status_code=409, detail="Node name already exists")
+            if is_proxy and "nodes" not in updated_node and "nodes" in nodes[index]:
+                updated_node["nodes"] = nodes[index]["nodes"]
+            nodes[index] = updated_node
+            return {
+                "status": "success",
+                "message": "Node updated" if is_proxy else "Child node updated",
+            }
 
         for i, node in enumerate(target_nodes):
             if node["name"] == node_name:
@@ -604,13 +726,37 @@ async def update_node(node_name: str, request: Request):
 
 
 @router.delete("/api/nodes/{node_name}")
-async def delete_node(node_name: str):
+async def delete_node(
+    node_name: str,
+    is_proxy: bool | None = None,
+    proxy_id: str | None = None,
+) -> dict[str, str]:
     """Delete a proxy or child node by ``node_name``.
 
-    Mirrors :func:`update_node`: matches top-level proxies first,
-    falls back to scanning children of each proxy.
+    Args:
+        node_name: Name of the selected row.
+        is_proxy: Optional query selector: True for a proxy, False for a child.
+        proxy_id: Parent name, required with is_proxy=False.
+
+    Returns:
+        Success status and a message identifying a proxy or child deletion.
+
+    Raises:
+        HTTPException: 400 for invalid selectors, 404 for an absent target,
+            409 for ambiguous scoped identity, or 500 for an unexpected failure.
+
+    Without selectors, preserves legacy proxy-first lookup. Explicit selectors
+    restrict deletion to exactly one row and never fall back to another scope.
     """
     try:
+        if is_proxy is not None or proxy_id is not None:
+            nodes, index = _management_node_location(node_name, is_proxy, proxy_id)
+            del nodes[index]
+            return {
+                "status": "success",
+                "message": "Node deleted" if is_proxy else "Child node deleted",
+            }
+
         original_count = len(target_nodes)
         _node_registry.replace(
             [node for node in target_nodes if node["name"] != node_name]
@@ -682,10 +828,9 @@ async def proxy_request(
 
     For security, non-socket targets must match a host/port already
     registered in :data:`_node_registry`; this prevents the endpoint
-    from being used as an open relay (SSRF).  Socket paths are
-    accepted as-is because they are local UDS endpoints. When frontend
-    authentication or a backend credential is configured, both supported
-    caller credential headers are removed and an
+    from being used as an open relay (SSRF); socket paths must be explicitly
+    configured at startup. When frontend authentication or a backend credential
+    is configured, both supported caller credential headers are removed and an
     independently configured backend credential is added instead.
     """
     target_port_or_socket = unquote(str(target_port_or_socket))
@@ -695,6 +840,11 @@ async def proxy_request(
     if is_socket_path:
         # For socket paths, use UDS transport
         socket_path = target_port_or_socket
+        if not _socket_allowed(socket_path, request.app.state.allowed_socket_paths):
+            raise HTTPException(
+                status_code=403,
+                detail="Socket path is not configured for proxy access",
+            )
         target_url = f"http://localhost/{path}"
 
         # Create UDS transport
@@ -875,7 +1025,7 @@ async def load_nodes_from_supplier(
 async def initialize_nodes(
     node_supplier_url: str | None = None,
     backend_authorization_header: str | None = None,
-) -> None:
+) -> frozenset[str]:
     """Initialize node configuration from CLI args or supplier URL.
 
     Args:
@@ -883,6 +1033,9 @@ async def initialize_nodes(
             nodes are loaded via :func:`load_nodes_from_supplier`.
             Otherwise falls back to ``args.nodes`` / ``args.config``.
         backend_authorization_header: Optional Bearer value for discovered nodes.
+
+    Returns:
+        UDS paths trusted through startup ``--nodes`` or ``--config``.
     """
     global args
 
@@ -891,6 +1044,7 @@ async def initialize_nodes(
 
     if node_supplier_url:
         await load_nodes_from_supplier(node_supplier_url, backend_authorization_header)
+        return frozenset()
     elif args.nodes:
         try:
             nodes = json.loads(args.nodes)
@@ -906,10 +1060,13 @@ async def initialize_nodes(
                     ]
                 )
                 print(f"Loaded {len(nodes)} target nodes from command line arguments")
+                return _configured_socket_paths(nodes)
         except json.JSONDecodeError:
             print("Failed to parse nodes JSON parameter")
     elif args.config:
         load_config(args.config)
+        return _configured_socket_paths(target_nodes)
+    return frozenset()
 
 
 # Minimum seconds between two supplier refreshes triggered by ``/``.
@@ -969,12 +1126,17 @@ async def serve_frontend(request: Request) -> FileResponse:
 
 
 # Helper function to fetch metrics from a single node
-async def _fetch_node_metrics(node: dict, authorization_header: str | None) -> str:
+async def _fetch_node_metrics(
+    node: dict,
+    authorization_header: str | None,
+    allowed_socket_paths: Collection[str],
+) -> str:
     """Fetch Prometheus metrics from one node.
 
     Args:
         node: Node dictionary containing name, host, and port.
         authorization_header: Optional Bearer value for the node request.
+        allowed_socket_paths: Operator-configured UDS paths eligible for access.
 
     Returns:
         Metrics text, or a Prometheus comment describing the failure.
@@ -984,6 +1146,11 @@ async def _fetch_node_metrics(node: dict, authorization_header: str | None) -> s
         is_socket_path = "/" in node["port"]
 
         if is_socket_path:
+            if not _socket_allowed(node["port"], allowed_socket_paths):
+                return (
+                    f"# ERROR: Socket path for {node['name']} is not configured "
+                    "for proxy access\n"
+                )
             # Use UDS transport for socket paths
             transport = httpx.AsyncHTTPTransport(uds=node["port"])
             # Use localhost as host
@@ -1039,7 +1206,11 @@ async def aggregated_metrics(request: Request) -> PlainTextResponse:
 
     metrics_results = await asyncio.gather(
         *[
-            _fetch_node_metrics(node, request.app.state.backend_authorization_header)
+            _fetch_node_metrics(
+                node,
+                request.app.state.backend_authorization_header,
+                request.app.state.allowed_socket_paths,
+            )
             for node in nodes
         ]
     )
@@ -1060,12 +1231,14 @@ async def aggregated_metrics(request: Request) -> PlainTextResponse:
 def create_app(
     http_authentication: APIKeyVerifier | None = None,
     backend_authorization_header: str | None = None,
+    allowed_socket_paths: Collection[str] = (),
 ) -> FastAPI:
     """Create and configure the frontend FastAPI application.
 
     Args:
         http_authentication: API keys accepted from frontend callers.
         backend_authorization_header: Bearer value sent to backend HTTP servers.
+        allowed_socket_paths: Operator-configured UDS paths eligible for access.
 
     Returns:
         Configured frontend application.
@@ -1078,6 +1251,7 @@ def create_app(
     )
     app.state.http_authentication = authentication
     app.state.backend_authorization_header = backend_authorization_header
+    app.state.allowed_socket_paths = frozenset(allowed_socket_paths)
     app.add_middleware(
         HTTPBearerAuthenticationMiddleware,
         public_paths=PUBLIC_FRONTEND_PATHS,
@@ -1154,6 +1328,15 @@ def main() -> None:
         help="URL to fetch node information from, e.g.: http://example.com/lmcache_infos",
     )
     parser.add_argument(
+        "--uds-allowlist",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help="Unix socket path or directory the dashboard may reach. Repeatable "
+        "and comma-separated; a directory, or a value ending in '/', covers "
+        "every socket below it. Needed for supplier-discovered sockets.",
+    )
+    parser.add_argument(
         "--log-level",
         type=str,
         default="warning",
@@ -1185,9 +1368,18 @@ def main() -> None:
     )
 
     # Initialize node configuration
-    asyncio.run(initialize_nodes(args.node_supplier_url, backend_authorization_header))
+    declared_socket_paths = asyncio.run(
+        initialize_nodes(args.node_supplier_url, backend_authorization_header)
+    )
+    # Supplier-discovered sockets stay untrusted unless the operator declares
+    # them, so discovery still works for UDS deployments.
+    allowed_socket_paths = _socket_allowlist(declared_socket_paths, args.uds_allowlist)
 
-    app = create_app(http_authentication, backend_authorization_header)
+    app = create_app(
+        http_authentication,
+        backend_authorization_header,
+        allowed_socket_paths,
+    )
     print(f"Monitoring service running at http://{args.host}:{args.port}")
     print(f"Node management: http://{args.host}:{args.port}/static/index.html")
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for scheme-based multiprocess request client selection."""
+"""Tests for multiprocess client endpoints and server transport selection."""
 
 # Standard
 from pathlib import Path
@@ -11,11 +11,10 @@ import grpc
 import pytest
 
 # First Party
-from lmcache.v1.client.transport import factory, grpc_impl, zmq_impl
+from lmcache.v1.client.transport import grpc_impl
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.engine_module import EngineModule
-from lmcache.v1.multiprocess.transport import server_factory
 from lmcache.v1.multiprocess.transport.grpc_impl.native_server import (
     GrpcNativeMultiprocessServer,
 )
@@ -40,129 +39,26 @@ def clear_key_environment(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize(
     ("server_url", "normalized_url"),
     [
-        ("localhost:5555", "tcp://localhost:5555"),
-        ("TCP://localhost:5555", "tcp://localhost:5555"),
-        ("ipc:///tmp/lmcache.sock", "ipc:///tmp/lmcache.sock"),
-        ("inproc://lmcache", "inproc://lmcache"),
-    ],
-)
-def test_factory_selects_zmq_by_scheme(
-    monkeypatch: pytest.MonkeyPatch,
-    server_url: str,
-    normalized_url: str,
-) -> None:
-    client = MagicMock(name="zmq_request_client")
-    create = MagicMock(return_value=client)
-    context = object()
-    monkeypatch.setattr(zmq_impl, "create_request_client", create)
-
-    result = RequestClientFactory.create(server_url, context=context)
-
-    assert result is client
-    create.assert_called_once_with(normalized_url, context=context)
-
-
-@pytest.mark.parametrize(
-    "server_url",
-    ["tcp://localhost:5555", "ipc:///tmp/lmcache.sock", "inproc://lmcache"],
-)
-@pytest.mark.parametrize("api_key", ["", "http-only-secret"])
-def test_factory_warns_and_ignores_explicit_zmq_api_key(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    server_url: str,
-    api_key: str,
-) -> None:
-    """Shared explicit credentials do not prevent creating a legacy ZMQ client."""
-    create = MagicMock()
-    context = object()
-    monkeypatch.setattr(zmq_impl, "create_request_client", create)
-    factory.logger.addHandler(caplog.handler)
-    try:
-        result = RequestClientFactory.create(
-            server_url, context=context, api_key=api_key
-        )
-    finally:
-        factory.logger.removeHandler(caplog.handler)
-
-    assert result is create.return_value
-    create.assert_called_once_with(server_url, context=context)
-    assert "Ignoring api_key for ZMQ" in caplog.text
-    assert "ZMQ requests remain unauthenticated" in caplog.text
-    assert "http-only-secret" not in caplog.text
-
-
-@pytest.mark.parametrize("variable", KEY_ENV_VARS)
-def test_zmq_client_ignores_http_key_environment(
-    monkeypatch: pytest.MonkeyPatch,
-    variable: str,
-) -> None:
-    """Inherited HTTP keys, including unreadable paths, do not affect ZMQ."""
-    monkeypatch.setenv(variable, "http-only-key-or-nonexistent-file")
-    create = MagicMock()
-    monkeypatch.setattr(zmq_impl, "create_request_client", create)
-
-    result = RequestClientFactory.create("tcp://localhost:5555")
-
-    assert result is create.return_value
-    create.assert_called_once_with("tcp://localhost:5555", context=None)
-
-
-@pytest.mark.parametrize("source", ["cli", *KEY_ENV_VARS])
-def test_request_server_factory_preserves_zmq_with_http_keys(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-    source: str,
-) -> None:
-    """HTTP-only key configurations keep ZMQ available with an honest warning."""
-    key_file = tmp_path / "key"
-    key_file.write_text("http-only-secret\n")
-    config = MPServerConfig(transport="zmq")
-    if source == "cli":
-        config.api_key_files = [str(key_file)]
-    else:
-        monkeypatch.setenv(
-            source, str(key_file) if source.endswith("_FILE") else "http-only-secret"
-        )
-    zmq_server_module = importlib.import_module(
-        "lmcache.v1.multiprocess.transport.zmq_impl.server"
-    )
-    build = MagicMock()
-    monkeypatch.setattr(zmq_server_module, "build_zmq_request_server", build)
-    server_factory.logger.addHandler(caplog.handler)
-    try:
-        result = create_request_server([], config)
-    finally:
-        server_factory.logger.removeHandler(caplog.handler)
-
-    assert result is build.return_value
-    build.assert_called_once_with([], config)
-    assert "ZMQ requests remain unauthenticated" in caplog.text
-    assert "http-only-secret" not in caplog.text
-
-
-@pytest.mark.parametrize(
-    ("server_url", "normalized_url"),
-    [
+        ("localhost:5555", "grpc://localhost:5555"),
         ("grpc://localhost:5555", "grpc://localhost:5555"),
+        ("tcp://localhost:5555", "grpc://localhost:5555"),
+        ("TCP://localhost:5555", "grpc://localhost:5555"),
         ("GRPC+UNIX:///tmp/lmcache.sock", "grpc+unix:///tmp/lmcache.sock"),
     ],
 )
-def test_factory_selects_grpc_by_scheme(
+def test_factory_normalizes_grpc_endpoint(
     monkeypatch: pytest.MonkeyPatch,
     server_url: str,
     normalized_url: str,
 ) -> None:
     client = MagicMock(name="grpc_request_client")
     create = MagicMock(return_value=client)
-    context = object()
     monkeypatch.setattr(grpc_impl, "create_request_client", create)
 
-    result = RequestClientFactory.create(server_url, context=context)
+    result = RequestClientFactory.create(server_url)
 
     assert result is client
-    create.assert_called_once_with(normalized_url, context=context, api_key=None)
+    create.assert_called_once_with(normalized_url, api_key=None)
 
 
 def test_factory_passes_explicit_grpc_api_key(
@@ -176,12 +72,20 @@ def test_factory_passes_explicit_grpc_api_key(
     result = RequestClientFactory.create("grpc://localhost:5555", api_key="secret")
 
     assert result is client
-    create.assert_called_once_with(
-        "grpc://localhost:5555", context=None, api_key="secret"
-    )
+    create.assert_called_once_with("grpc://localhost:5555", api_key="secret")
 
 
-@pytest.mark.parametrize("server_url", ["", "grpc://", "http://localhost:5555"])
+@pytest.mark.parametrize(
+    "server_url",
+    [
+        "",
+        "grpc://",
+        "tcp://",
+        "http://localhost:5555",
+        "ipc:///tmp/lmcache.sock",
+        "inproc://lmcache",
+    ],
+)
 def test_factory_rejects_invalid_or_unsupported_urls(server_url: str) -> None:
     with pytest.raises(ValueError):
         RequestClientFactory.create(server_url)
@@ -205,22 +109,21 @@ def test_request_server_factory_selects_grpc_server(
     build.assert_called_once_with(modules, config)
 
 
-def test_request_server_factory_selects_zmq_server(
+def test_request_server_factory_builds_grpc_server_with_configured_keys(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    zmq_server_module = importlib.import_module(
-        "lmcache.v1.multiprocess.transport.zmq_impl.server"
+    """A gRPC server with configured keys is built, not rejected."""
+    monkeypatch.setenv("LMCACHE_API_KEY", "secret")
+    grpc_server_module = importlib.import_module(
+        "lmcache.v1.multiprocess.transport.grpc_impl.server_builder"
     )
-    server = MagicMock(name="zmq_request_server")
-    build = MagicMock(return_value=server)
-    modules: list[EngineModule] = []
-    config = MPServerConfig(transport="zmq")
-    monkeypatch.setattr(zmq_server_module, "build_zmq_request_server", build)
+    build = MagicMock()
+    monkeypatch.setattr(grpc_server_module, "build_grpc_request_server", build)
 
-    result = create_request_server(modules, config)
+    result = create_request_server([], MPServerConfig(transport="grpc"))
 
-    assert result is server
-    build.assert_called_once_with(modules, config)
+    assert result is build.return_value
+    build.assert_called_once()
 
 
 @requires_pygrpc_native

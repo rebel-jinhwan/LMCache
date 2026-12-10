@@ -7,12 +7,6 @@ from __future__ import annotations
 # Standard
 from typing import TYPE_CHECKING
 
-# First Party
-from lmcache.logging import init_logger
-from lmcache.v1.multiprocess.transport.auth import load_request_authentication
-
-logger = init_logger(__name__)
-
 if TYPE_CHECKING:
     # First Party
     from lmcache.v1.multiprocess.config import MPServerConfig
@@ -28,31 +22,16 @@ def create_request_server(
 
     Args:
         modules: Ordered business modules composing the cache server.
-        mp_config: Multiprocess server configuration selecting ZMQ or gRPC.
-            Keys protect HTTP and gRPC. With ZMQ, configured keys protect only
-            HTTP and a warning is emitted; request authentication is unchanged.
+        mp_config: Multiprocess server configuration selecting the transport.
+            The server loads the accepted request keys and enforces them on
+            every request; keys also protect the HTTP API.
 
     Returns:
         Configured, but not yet started, request server.
     """
-    if mp_config.transport == "grpc":
-        # First Party
-        from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
-            build_grpc_request_server,
-        )
-
-        return build_grpc_request_server(modules, mp_config)
-
-    if load_request_authentication(mp_config.api_key_files).enabled:
-        logger.warning(
-            "API keys protect only the HTTP API with ZMQ transport; "
-            "ZMQ requests remain unauthenticated. Use --transport grpc "
-            "to authenticate requests."
-        )
-
     # First Party
-    from lmcache.v1.multiprocess.transport.zmq_impl.server import (
-        build_zmq_request_server,
+    from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
+        build_grpc_request_server,
     )
 
-    return build_zmq_request_server(modules, mp_config)
+    return build_grpc_request_server(modules, mp_config)
