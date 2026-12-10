@@ -188,6 +188,21 @@ How the two layouts relate inside the backend:
   that the block-granular copies stay on the device and the chunk crosses the
   boundary once. The paged layers must be contiguous for those whole-block
   copies to be direct; `validate_mla_layers` pins that too.
+- **The device staging is placed across the chiplets.** Each thread's buffer
+  is as large as a chunk (93 MiB for DeepSeek-V3.2 with 2048-token blocks).
+  `kv_ops.py` places it with `torch.rbln.set_device_alloc` in slices of whole
+  layers, one per chiplet, for two reasons:
+  - With the default placement the whole buffer lands on chiplet 0.
+  - A default buffer that a retrieve fills from the host before any store has
+    used it stays in the runtime's host mirror. Every retrieve on a server
+    thread that only retrieves then fans out from host memory. Placement
+    allocates the device memory up front.
+
+  The slices follow the layers, although the paged KV of the captured serves
+  is split by token. A token split makes the device-to-device block copies
+  about ten times slower on rebel 0.12.1; a layer split leaves them as fast as
+  on chiplet 0. torch-rbln before 0.12.1a0 has no `set_device_alloc`, and the
+  buffer keeps the default placement there.
 - **Nothing to squeeze, so the rank is pinned instead.**
   `validate_mla_layers` in `kv_layout.py` mirrors `squeeze_singleton_axis`'s
   strictness -- the detected format has already established what the caller

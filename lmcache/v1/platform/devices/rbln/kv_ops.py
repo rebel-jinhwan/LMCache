@@ -23,7 +23,9 @@ gathered into (or fanned out of) a persistent device buffer with
 device-to-device copies, and the chunk crosses the device boundary in one
 contiguous DMA. Every copy is a whole contiguous block, so it takes
 torch-rbln's direct ``memcpy_v2v`` path with no index tensor and no
-``submit_or_fallback`` CPU fallback behind it.
+``submit_or_fallback`` CPU fallback behind it. The device buffer is placed in
+slices of whole layers across the chiplets rather than all on chiplet 0; see
+:func:`_device_staging`.
 
 Implemented with torch ops only -- no compiled extension.
 """
@@ -280,6 +282,16 @@ def _device_staging(
     a thread pool; a shared buffer would let one transfer overwrite another's
     staged bytes between the two legs.
 
+    On an RBLN device the allocation is placed across the chiplets with
+    :func:`_place_layers_across_chiplets`, for two reasons. With the default
+    placement the whole chunk-sized buffer lands on chiplet 0. And a buffer
+    that a retrieve fills from the host before any store has used it stays in
+    the runtime's host mirror, so the device-to-device fan-out reads host
+    memory on every retrieve of a thread that only retrieves. Placing the
+    buffer allocates its device memory up front, whichever transfer comes
+    first. A torch-rbln older than 0.12.1a0 has no ``set_device_alloc``; the
+    buffer then keeps the default placement.
+
     Args:
         n_layers: Layers in the chunk.
         n_tokens: Tokens the caller needs room for.
@@ -299,8 +311,32 @@ def _device_staging(
     buf = buffers.get(key)
     if buf is None or buf.numel() < numel:
         buf = torch.empty(numel, dtype=dtype, device=device)
+        if device.type == "rbln" and hasattr(torch.rbln, "set_device_alloc"):
+            _place_layers_across_chiplets(buf, n_layers)
         buffers[key] = buf
     return buf[:numel].view(n_layers, n_tokens, hidden)
+
+
+def _place_layers_across_chiplets(buf: torch.Tensor, n_layers: int) -> None:
+    """Place the flat staging ``buf`` in slices of whole layers, one per chiplet.
+
+    ``buf`` holds ``n_layers`` equal layers; they are split into contiguous
+    slices on ``min(num_chiplet, n_layers)`` chiplets. The slices follow the
+    layers, not the tokens the paged KV is split by: a token split makes the
+    device-to-device block copies about ten times slower on rebel 0.12.1. A
+    later, smaller view of ``buf`` (a trailing chunk or a prefix skip) keeps
+    these element ranges, so its layers no longer line up with the slices;
+    the copies stay correct.
+    """
+    per_layer = buf.numel() // n_layers
+    slices = min(torch.rbln.get_device_properties(buf.device).num_chiplet, n_layers)
+    # First element of each slice, then the end of the buffer.
+    bounds = [per_layer * (n_layers * s // slices) for s in range(slices + 1)]
+    placements = [
+        torch.rbln.DevicePlacement(0, s, ((0, bounds[s], bounds[s + 1]),))
+        for s in range(slices)
+    ]
+    torch.rbln.set_device_alloc(buf, placements)
 
 
 def _mla_block_pairs(

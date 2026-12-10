@@ -19,6 +19,10 @@ They skip unless ``torch.rbln`` reports a usable NPU, so they run only on the
 ``rbln-mp-test`` Buildkite lane.
 """
 
+# Standard
+from concurrent.futures import ThreadPoolExecutor
+from typing import Callable
+
 # Third Party
 import pytest
 import torch
@@ -31,6 +35,10 @@ from lmcache.v1.client.transfer_context.base import (
 from lmcache.v1.common.ops_types import PageBufferShapeDesc
 from lmcache.v1.platform.devices.rbln import RblnDeviceSpec
 from lmcache.v1.platform.devices.rbln.device_ops import RblnDeviceOps
+from lmcache.v1.platform.devices.rbln.kv_ops import (
+    gather_blocks_to_chunk_mla,
+    scatter_chunk_to_blocks_mla,
+)
 import lmcache.lmcache_native as lmcache_native
 
 EngineKVFormat = lmcache_native.EngineKVFormat
@@ -73,6 +81,19 @@ def _bound_device_tensor(source: torch.Tensor) -> torch.Tensor:
     torch.rbln.bind_device_memory(tensor)
     tensor.copy_(source)
     return tensor
+
+
+def _used_per_chiplet() -> list[int]:
+    """Bytes of device memory in use on each chiplet of ``rbln:0``."""
+    info = torch.rbln.mem_get_info_per_chiplet(0)
+    chiplets = torch.rbln.get_device_properties("rbln:0").num_chiplet
+    return [info[f"npu.0.chiplet.{c}.used"] for c in range(chiplets)]
+
+
+def _on_new_thread(fn: Callable[[], None]) -> None:
+    """Run ``fn`` on a thread that has not staged anything yet."""
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(fn).result()
 
 
 def _transfer(
@@ -208,3 +229,76 @@ def test_mla_round_trip_on_device() -> None:
         EngineKVFormat.NL_X_NB_BS_HS,
         _shape_desc(kv_size=1, num_heads=1, head_size=MLA_HEAD_SIZE),
     )
+
+
+@pytest.mark.parametrize("store", [True, False], ids=["store", "retrieve"])
+def test_mla_staging_is_spread_across_the_chiplets(store: bool) -> None:
+    """A thread's first MLA transfer stages on every chiplet, not on chiplet 0.
+
+    The staging buffer is as large as the chunk. Left to the default
+    placement, a store puts all of it on chiplet 0. A retrieve on a thread that
+    has not stored fills it from the host, which leaves it in the runtime's
+    host mirror, so the fan-out reads from host memory. Six layers over four
+    chiplets also covers layer slices of unequal size.
+    """
+    if torch.rbln.get_device_properties("rbln:0").num_chiplet < 2:
+        pytest.skip("needs an NPU with more than one chiplet")
+    torch.manual_seed(17)
+    num_layers, block_size, head_size = 6, 2048, 4096
+    cpu_layers = [
+        torch.randn((2, block_size, head_size), dtype=DTYPE) for _ in range(num_layers)
+    ]
+    paged = [_bound_device_tensor(layer) for layer in cpu_layers]
+    chunk = torch.randn((num_layers, block_size, head_size), dtype=DTYPE)
+    torch.rbln.synchronize()
+    # Return the staging of earlier tests' threads, so this one allocates anew.
+    torch.rbln.empty_cache()
+    before = _used_per_chiplet()
+
+    def transfer() -> None:
+        if store:
+            gather_blocks_to_chunk_mla(paged, [1], chunk)
+        else:
+            scatter_chunk_to_blocks_mla(paged, [1], chunk)
+        torch.rbln.synchronize()
+
+    _on_new_thread(transfer)
+
+    grown = [after - b for after, b in zip(_used_per_chiplet(), before, strict=True)]
+    staging_bytes = chunk.numel() * chunk.element_size()
+    assert all(g > 0 for g in grown), grown
+    assert grown[0] < staging_bytes // 2, grown
+    if store:
+        assert torch.equal(chunk, torch.stack([layer[1] for layer in cpu_layers]))
+    else:
+        assert torch.equal(torch.stack([layer[1].cpu() for layer in paged]), chunk)
+
+
+def test_mla_round_trip_without_placement_support(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A torch-rbln without ``set_device_alloc`` still moves MLA KV exactly.
+
+    torch-rbln releases before 0.12.1a0 cannot place the staging buffer, so
+    it keeps the default placement.
+    """
+    monkeypatch.delattr(torch.rbln, "set_device_alloc")
+    torch.manual_seed(19)
+    cpu_layers = [
+        torch.randn((NUM_BLOCKS, BLOCK_SIZE, MLA_HEAD_SIZE), dtype=DTYPE)
+        for _ in range(NUM_LAYERS)
+    ]
+    paged = [_bound_device_tensor(layer) for layer in cpu_layers]
+    restored = [_bound_device_tensor(torch.zeros_like(layer)) for layer in cpu_layers]
+    chunk = torch.zeros((NUM_LAYERS, CHUNK_TOKENS, MLA_HEAD_SIZE), dtype=DTYPE)
+    block_ids = list(range(BLOCKS_PER_CHUNK))
+
+    def round_trip() -> None:
+        gather_blocks_to_chunk_mla(paged, block_ids, chunk)
+        scatter_chunk_to_blocks_mla(restored, block_ids, chunk)
+        torch.rbln.synchronize()
+
+    _on_new_thread(round_trip)
+
+    for layer, want in zip(restored, cpu_layers, strict=True):
+        assert torch.equal(layer[:BLOCKS_PER_CHUNK].cpu(), want[:BLOCKS_PER_CHUNK])
